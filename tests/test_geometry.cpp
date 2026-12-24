@@ -138,20 +138,22 @@ void test_clothing_foundation_posed_placement() {
                 // Check specific parts:
                 auto head_pl = placement.get(npc::BodyPart::Head);
                 TEST_ASSERT_EQ(head_pl.bounds.width, 7);
-                if (state == npc::AnimationState::Fall) {
-                    TEST_ASSERT_EQ(head_pl.bounds.height, 6);
-                } else {
-                    TEST_ASSERT_EQ(head_pl.bounds.height, 8);
-                }
+                TEST_ASSERT_EQ(head_pl.bounds.height, 8);
 
                 auto torso_pl = placement.get(npc::BodyPart::Torso);
-                TEST_ASSERT_EQ(torso_pl.bounds.width, geo.shoulder_w);
+                bool profile_view = (dir == npc::Direction::East || dir == npc::Direction::West)
+                    && (state == npc::AnimationState::Walk || state == npc::AnimationState::Run);
+                TEST_ASSERT_EQ(torso_pl.bounds.width, profile_view ? std::max(7, geo.shoulder_w - 3) : geo.shoulder_w);
 
-                auto larm_pl = placement.get(npc::BodyPart::LeftArm);
-                TEST_ASSERT_EQ(larm_pl.bounds.width, geo.arm_base_thick);
-
-                auto lleg_pl = placement.get(npc::BodyPart::LeftLeg);
-                TEST_ASSERT_EQ(lleg_pl.bounds.width, geo.thigh_thick);
+                // Bent limbs span the full path from the shoulder/hip to the wrist/ankle.
+                auto arm = placement.get(npc::BodyPart::LeftArm);
+                auto leg = placement.get(npc::BodyPart::LeftLeg);
+                TEST_ASSERT(arm.bounds.width >= geo.arm_base_thick);
+                TEST_ASSERT(leg.bounds.width >= geo.thigh_thick);
+                TEST_ASSERT_EQ(arm.bounds.y, torso_pl.bounds.y + 1);
+                TEST_ASSERT_EQ(leg.bounds.y, torso_pl.attach_point.y);
+                TEST_ASSERT_EQ(arm.attach_point.y, placement.get(npc::BodyPart::LeftHand).bounds.y);
+                TEST_ASSERT_EQ(leg.attach_point.y, placement.get(npc::BodyPart::LeftFoot).bounds.y);
             }
         }
     }
@@ -341,7 +343,56 @@ static void test_proportions_torso_and_arm_ratio() {
     std::cout << "[PASS] Torso and arm ratios verified.\n";
 }
 
+static void test_motion_cycles() {
+    using namespace npc;
+    auto profile = CharacterProfile::create_default();
+    auto geo = profile.derived_geometry();
+    auto pose = [&](AnimationState state, Direction dir, float time) {
+        return compute_posed_placement(geo, 0.f, {}, {state, dir, time, 1.f});
+    };
+    for (Direction dir : {Direction::South, Direction::North, Direction::East, Direction::West}) {
+        auto idle = pose(AnimationState::Idle, dir, 0);
+        int floor = idle.get(BodyPart::LeftFoot).bounds.y;
+        auto inhale = pose(AnimationState::Idle, dir, .5f);
+        TEST_ASSERT(inhale.get(BodyPart::Head).bounds.y < idle.get(BodyPart::Head).bounds.y);
+        TEST_ASSERT_EQ(inhale.get(BodyPart::LeftFoot).bounds.y, floor);
+        bool left_up = false, right_up = false, flight = false;
+        for (int i = 0; i < 60; ++i) {
+            auto walk = pose(AnimationState::Walk, dir, i / 60.f);
+            int l = walk.get(BodyPart::LeftFoot).bounds.y;
+            int r = walk.get(BodyPart::RightFoot).bounds.y;
+            TEST_ASSERT_EQ(std::max(l, r), floor);
+            left_up |= l < floor;
+            right_up |= r < floor;
+            auto run = pose(AnimationState::Run, dir, i / 60.f);
+            flight |= run.get(BodyPart::LeftFoot).bounds.y < floor &&
+                      run.get(BodyPart::RightFoot).bounds.y < floor;
+        }
+        TEST_ASSERT(left_up && right_up && flight);
+        auto fall = pose(AnimationState::Fall, dir, .6f);
+        TEST_ASSERT(fall.get(BodyPart::Head).bounds.y > idle.get(BodyPart::Head).bounds.y);
+        TEST_ASSERT_EQ(fall.get(BodyPart::LeftFoot).bounds.y, floor);
+        TEST_ASSERT(fall.get(BodyPart::Head) == pose(AnimationState::Fall, dir, 2).get(BodyPart::Head));
+        for (auto state : {AnimationState::Idle, AnimationState::Walk, AnimationState::Run,
+                           AnimationState::Attack, AnimationState::Fall, AnimationState::Swim}) {
+            auto start = CharacterGenerator::render_profile(profile, {state, dir, 0, 1});
+            auto moving = CharacterGenerator::render_profile(profile, {state, dir, .5f, 1});
+            auto paused = CharacterGenerator::render_profile(profile, {state, dir, .5f, 0});
+            TEST_ASSERT(start.pixels != moving.pixels);
+            TEST_ASSERT(start.pixels == paused.pixels);
+        }
+    }
+    for (auto dir : {Direction::East, Direction::West}) {
+        auto a = pose(AnimationState::Walk, dir, .225f);
+        auto b = pose(AnimationState::Walk, dir, .673f);
+        int foot = a.get(BodyPart::LeftFoot).bounds.x - b.get(BodyPart::LeftFoot).bounds.x;
+        int hand = a.get(BodyPart::LeftHand).bounds.x - b.get(BodyPart::LeftHand).bounds.x;
+        TEST_ASSERT(foot * hand < 0);
+    }
+}
+
 int main() {
+    test_motion_cycles();
     std::cout << "Running BodyGeometry unit tests (v0.3.3.1)...\n";
     test_compute_geometry_accuracy();
     test_geometry_overrides();

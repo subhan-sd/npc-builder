@@ -125,3 +125,13 @@ target_include_directories(benchmark_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extension/CMakeLists.txt" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extension/godot-cpp/CMakeLists.txt")
     add_subdirectory(extension)
 endif()
+
+add_executable(test_equipment tests/test_equipment.cpp)
+target_link_libraries(test_equipment PRIVATE npc_core)
+target_include_directories(test_equipment PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+add_test(NAME EquipmentLayerTest COMMAND test_equipment)
+
+add_executable(test_aging tests/test_aging.cpp)
+target_link_libraries(test_aging PRIVATE npc_core)
+target_include_directories(test_aging PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+add_test(NAME AgingTest COMMAND test_aging)

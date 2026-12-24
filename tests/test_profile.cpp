@@ -361,7 +361,73 @@ static void test_morphology_presets() {
     std::cout << "[PASS] Canonical morphology presets verified.\n";
 }
 
+void test_female_portraits() {
+    auto p = npc::CharacterGenerator::generate_female_profile(12345);
+    TEST_ASSERT(p == npc::CharacterGenerator::generate_female_profile(12345));
+    TEST_ASSERT(p.geometry_override.chest_curve == 2);
+    TEST_ASSERT(npc::HairModules::unpack(p.appearance.hair_style, 4).beard == 0);
+    std::vector<std::vector<npc::ColorRGBA>> cuts;
+    for (uint8_t i = 0; i < 12; ++i) {
+        p.appearance.hair_style = i;
+        auto front = npc::CharacterGenerator::render_profile(p, {}).pixels;
+        for (const auto& other : cuts) TEST_ASSERT(front != other);
+        cuts.push_back(front);
+    }
+    for (int id = 0; id < 144; ++id) {
+        p.appearance.hair_style = id;
+        TEST_ASSERT(npc::HairModules::unpack(id, 4).pack(4) == id);
+        npc::CharacterProfile restored;
+        TEST_ASSERT(npc::Serializer::deserialize_profile(npc::Serializer::serialize_profile(p), restored));
+        TEST_ASSERT(restored == p);
+    }
+    p.appearance.hair_style = 144;
+    TEST_ASSERT(!npc::ProfileValidator::validate(p).is_ok());
+}
+
+void test_modular_faces() {
+    auto p = npc::CharacterGenerator::generate_profile_from_seed(12345);
+    TEST_ASSERT(p.generation.generator_version == 3);
+    TEST_ASSERT(p == npc::CharacterGenerator::generate_profile_from_seed(12345));
+    auto& face = p.appearance;
+    face.hair_style = 1;
+    face.eye_shape = face.nose_shape = face.mouth_shape = 0;
+    face.eye_spacing = 1;
+    auto front = [&]() { return npc::CharacterGenerator::render_profile(p, {}).pixels; };
+    const auto baseline = front();
+    for (auto field : {&face.eye_shape, &face.eye_spacing, &face.nose_shape, &face.mouth_shape}) {
+        ++*field;
+        TEST_ASSERT(front() != baseline);
+        --*field;
+    }
+    std::vector<std::vector<npc::ColorRGBA>> poses;
+    for (int i = 0; i < 6; ++i) {
+        face.expression = static_cast<npc::Expression>(i);
+        auto pixels = front();
+        for (const auto& prior : poses) TEST_ASSERT(pixels != prior);
+        poses.push_back(pixels);
+    }
+    face.expression = npc::Expression::Neutral;
+    poses.clear();
+    for (uint8_t cut = 0; cut < 8; ++cut) {
+        face.hair_style = cut;
+        auto pixels = front();
+        for (const auto& prior : poses) TEST_ASSERT(pixels != prior);
+        poses.push_back(pixels);
+    }
+    for (int id = 0; id < 96; ++id) {
+        face.hair_style = id;
+        TEST_ASSERT(npc::HairModules::unpack(id).pack() == id);
+        npc::CharacterProfile restored;
+        TEST_ASSERT(npc::Serializer::deserialize_profile(npc::Serializer::serialize_profile(p), restored));
+        TEST_ASSERT(restored == p);
+    }
+    face.hair_style = 96;
+    TEST_ASSERT(!npc::ProfileValidator::validate(p).is_ok());
+}
+
 int main() {
+    test_modular_faces();
+    test_female_portraits();
     std::cout << "Running CharacterProfile unit tests (v0.3.2)...\n";
     test_morphology_presets();
     test_profile_default_and_validation();

@@ -11,7 +11,9 @@ namespace npc {
 class Serializer {
 public:
     static constexpr uint32_t SERIALIZER_FORMAT_VERSION = 2;
-    static constexpr uint32_t PROFILE_FORMAT_VERSION = 5;
+    static constexpr uint32_t PROFILE_FORMAT_VERSION = 7;
+    static constexpr uint32_t LEGACY_PROFILE_FORMAT_V6 = 6;
+    static constexpr uint32_t LEGACY_PROFILE_FORMAT_V5 = 5;
     static constexpr uint32_t LEGACY_PROFILE_FORMAT_V4 = 4;
     static constexpr uint32_t LEGACY_PROFILE_FORMAT_VERSION = 3;
 
@@ -120,7 +122,7 @@ public:
                 eye_spacing < 1 || eye_spacing > 2 ||
                 nose < 0 || nose > 1 ||
                 mouth < 0 || mouth > 1 ||
-                hair_style < 0 || hair_style > 3) {
+                hair_style < 0 || hair_style > HairModules::limit(out_app.generator_version)) {
                 return false;
             }
 
@@ -223,6 +225,8 @@ public:
            << " " << p.geometry_override.torso_h
            << " " << p.geometry_override.arm_len;
 
+        ss << " " << p.age_years << " " << p.geometry_override.chest_curve;
+
         // Injuries
         ss << " " << p.physical.conditions.injuries.size();
         for (const auto& inj : p.physical.conditions.injuries) {
@@ -247,7 +251,8 @@ public:
             return false;
         }
 
-        if (format_version == PROFILE_FORMAT_VERSION) {
+        out_p.age_years = 25;
+        if (format_version == PROFILE_FORMAT_VERSION || format_version == LEGACY_PROFILE_FORMAT_V6 || format_version == LEGACY_PROFILE_FORMAT_V5) {
             uint32_t schema = 0;
             if (!(ss >> schema)) return false;
             if (schema != PROFILE_SCHEMA_VERSION) return false;
@@ -293,6 +298,7 @@ public:
                 return false;
             }
 
+            if (hair_style < 0 || hair_style > HairModules::limit(out_p.generation.generator_version)) return false;
             out_p.appearance.eye_shape = static_cast<uint8_t>(eye_shape);
             out_p.appearance.eye_spacing = static_cast<uint8_t>(eye_spacing);
             out_p.appearance.nose_shape = static_cast<uint8_t>(nose);
@@ -328,32 +334,42 @@ public:
                      >> out_p.geometry_override.arm_len)) {
                 return false;
             }
-            out_p.body_geometry = out_p.derived_geometry();
-
-            // Injuries
-            size_t injury_count = 0;
-            if (!(ss >> injury_count)) return false;
-            out_p.physical.conditions.injuries.clear();
-            out_p.physical.conditions.injuries.reserve(injury_count);
-
-            for (size_t i = 0; i < injury_count; ++i) {
-                InjuryCondition inj;
-                int part, type, act, hld;
-                if (!(ss >> inj.condition_id >> part >> type >> inj.severity >> inj.visual_seed >> act >> hld)) {
-                    return false;
+            // Two historical branches wrote different payloads as format 6.
+            // Parse each complete candidate and accept only validated, fully consumed data.
+            const auto payload_pos = ss.tellg();
+            auto parse_tail = [&](int layout) {
+                ss.clear();
+                ss.seekg(payload_pos);
+                out_p.age_years = 25;
+                out_p.geometry_override.chest_curve = 0;
+                if (layout == 2) {
+                    if (!(ss >> out_p.age_years >> out_p.geometry_override.chest_curve)) return false;
+                } else if (layout == 1) {
+                    if (!(ss >> out_p.geometry_override.chest_curve)) return false;
                 }
-                if (act < 0 || act > 1 || hld < 0 || hld > 1) {
-                    return false;
+                if (out_p.age_years < 1 || out_p.age_years > 100 ||
+                    out_p.geometry_override.chest_curve < 0 || out_p.geometry_override.chest_curve > 4) return false;
+                out_p.body_geometry = out_p.derived_geometry();
+                size_t count = 0;
+                if (!(ss >> count) || count > 4096) return false;
+                out_p.physical.conditions.injuries.clear();
+                for (size_t i = 0; i < count; ++i) {
+                    InjuryCondition inj;
+                    int part, type, active, healed;
+                    if (!(ss >> inj.condition_id >> part >> type >> inj.severity >> inj.visual_seed >> active >> healed)) return false;
+                    if (part < 0 || part >= static_cast<int>(BodyPart::Count) || type < 0 || type > static_cast<int>(ConditionType::BloodStain) || active < 0 || active > 1 || healed < 0 || healed > 1) return false;
+                    inj.body_part = static_cast<BodyPart>(part);
+                    inj.type = static_cast<ConditionType>(type);
+                    inj.active = active;
+                    inj.healed = healed;
+                    out_p.physical.conditions.injuries.push_back(inj);
                 }
-                inj.body_part = static_cast<BodyPart>(part);
-                inj.type = static_cast<ConditionType>(type);
-                inj.active = (act != 0);
-                inj.healed = (hld != 0);
-                out_p.physical.conditions.injuries.push_back(inj);
-            }
-
-            auto res = ProfileValidator::validate(out_p);
-            return res.is_ok();
+                ss >> std::ws;
+                return ss.eof() && ProfileValidator::validate(out_p).is_ok();
+            };
+            if (format_version == PROFILE_FORMAT_VERSION) return parse_tail(2);
+            if (format_version == LEGACY_PROFILE_FORMAT_V5) return parse_tail(0);
+            return parse_tail(2) || parse_tail(1);
         } else if (format_version == LEGACY_PROFILE_FORMAT_V4) {
             // Backward compatibility: import Format V4 into CharacterProfile
             uint32_t schema = 0;
@@ -401,6 +417,7 @@ public:
                 return false;
             }
 
+            if (hair_style < 0 || hair_style > HairModules::limit(out_p.generation.generator_version)) return false;
             out_p.appearance.eye_shape = static_cast<uint8_t>(eye_shape);
             out_p.appearance.eye_spacing = static_cast<uint8_t>(eye_spacing);
             out_p.appearance.nose_shape = static_cast<uint8_t>(nose);
@@ -507,6 +524,7 @@ public:
                 return false;
             }
 
+            if (hair_style < 0 || hair_style > HairModules::limit(out_p.generation.generator_version)) return false;
             out_p.appearance.eye_shape = static_cast<uint8_t>(eye_shape);
             out_p.appearance.eye_spacing = static_cast<uint8_t>(eye_spacing);
             out_p.appearance.nose_shape = static_cast<uint8_t>(nose);

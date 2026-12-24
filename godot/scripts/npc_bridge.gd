@@ -58,6 +58,11 @@ func generate_profile(seed_val: int, npc_id: int = 1) -> Dictionary:
 		return _generator.generate_profile(seed_val, npc_id)
 	return {}
 
+func generate_female_profile(seed_val: int, npc_id: int = 1) -> Dictionary:
+	if _generator != null:
+		return _generator.generate_female_profile(seed_val, npc_id)
+	return {}
+
 func validate_profile(profile: Dictionary) -> Dictionary:
 	if _generator != null:
 		return _generator.validate_profile(profile)

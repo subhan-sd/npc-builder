@@ -215,171 +215,183 @@ struct PosedPlacement {
     }
 };
 
-// Compute posed placement matching exactly the coordinates used by generator.cpp render().
-// Pure foundation helper, does not alter render() execution path.
+namespace detail {
+
+// Horizontal position along a bent limb, sampled once per pixel row.
+// The final row is the wrist or ankle, shared by skin, clothes and attachments.
+struct Limb {
+    int x, y, length;
+    int bend = 0, reach = 0;
+
+    int at(int row) const {
+        float u = std::clamp(float(row) / length, 0.f, 1.f);
+        return x + int(std::round(u * reach + (1.f - std::abs(2*u - 1)) * bend));
+    }
+};
+
+struct FramePose {
+    int head_x, head_y, torso_h, lean, shoulder_w;
+    Limb left_arm, right_arm, left_leg, right_leg;
+};
+
+inline FramePose frame_pose(const BodyGeometry& g, float posture, const AnimationCommand& cmd) {
+    const float t = cmd.anim_time * cmd.speed;
+    const int dir = cmd.direction == Direction::East ? 1 : cmd.direction == Direction::West ? -1 : 0;
+    const auto px = [](float v) { return int(std::round(v)); };
+    int rise = 0, tilt = 0, sway = 0, compress = 0;
+    int shoulders = g.shoulder_w;
+    int inset = 0;
+    const int drop = posture > .2f ? px(posture * 1.5f) : 0;
+    const int gap = 2 + g.leg_gap;
+    Limb la{0, 0, g.arm_len - 2}, ra = la;
+    Limb ll{16-gap, 0, g.leg_len - 1}, rl{16+gap, 0, g.leg_len - 1};
+
+    switch (cmd.state) {
+    case AnimationState::Idle: {
+        // Keep time zero as the neutral pose for item exports.
+        float breath = std::sin(t * 2.4f);
+        rise = breath > .45f ? 1 : 0;
+        la.reach = breath < -.55f ? -1 : 0;
+        ra.reach = -la.reach;
+        la.bend = -rise;
+        ra.bend = rise;
+        break;
+    }
+    case AnimationState::Walk:
+    case AnimationState::Run: {
+        bool run = cmd.state == AnimationState::Run;
+        float phase = t * (run ? 12.f : 7.f);
+        float stride = std::sin(phase), pass = std::cos(phase);
+        rise = run ? px(2 * stride * stride) : -px(stride * stride);
+        tilt = dir * (run ? 2 : 1);
+        sway = dir ? 0 : -px(pass);
+        if (dir) {
+            shoulders = std::max(7, shoulders - 3);
+            inset = shoulders / 2;
+            ll.x = 15;
+            rl.x = 17;
+        }
+        auto step = [&](Limb& leg, Limb& arm, int side) {
+            float swing = side * stride;
+            float lift = std::max(0.f, side * pass);
+            leg.length -= px(lift * (run ? 5 : 3));
+            leg.reach = dir ? dir * px((run ? 8 : 6) * swing - lift * 2) - side
+                            : -side * px(lift);
+            leg.bend = dir * px(lift * (run ? 5 : 3));
+            arm.reach = dir ? dir * px(-(run ? 9 : 7) * swing + (run ? 1 : 0)) - side
+                            : side * px(1 + swing);
+            arm.bend = dir ? -dir * (run ? 3 : 1) : side;
+            arm.length -= px(dir ? (run ? 4 : 1) + 2 * swing * swing
+                                 : (run ? 4 : 2) * (1 + swing));
+        };
+        step(ll, la, -1);
+        step(rl, ra, 1);
+        break;
+    }
+    case AnimationState::Attack: {
+        // Draw back, thrust quickly, then settle before the next strike.
+        float phase = t * 7.f;
+        float wind = std::sin(phase);
+        float hit = std::max(0.f, -wind);
+        hit = hit * hit * hit;
+        int facing = dir ? dir : 1;
+        inset = dir ? 3 : 1;
+        tilt = facing * px(2 * hit - wind);
+        rise = -px(hit * 2);
+        ll.reach = -2;
+        rl.reach = 2;
+        Limb& strike = facing > 0 ? ra : la;
+        Limb& guard = facing > 0 ? la : ra;
+        strike.length = std::max(3, px(strike.length * (.65f - .39f * hit)));
+        strike.reach = facing * px(6 * hit - 3 * wind);
+        strike.bend = facing * px(2 * (1 - hit));
+        guard.length = std::max(4, guard.length - 5);
+        guard.bend = -2 * facing;
+        guard.reach = facing * 2;
+        break;
+    }
+    case AnimationState::Fall: {
+        float u = std::clamp(t / .55f, 0.f, 1.f);
+        float fall = u * u * (3 - 2 * u);
+        compress = px((g.torso_h - 7) * fall);
+        rise = -compress - px((g.leg_len - 5) * fall);
+        tilt = (dir ? dir : -1) * px(4 * fall);
+        ll.bend = -px(3 * fall);
+        rl.bend = -ll.bend;
+        ll.reach = -px(2 * fall);
+        rl.reach = -ll.reach;
+        la.reach = -px(4 * std::sin(u * 3.141593f));
+        ra.reach = -la.reach;
+        la.length = ra.length = std::min(la.length, g.torso_h + g.leg_len + rise - 3);
+        break;
+    }
+    case AnimationState::Swim: {
+        float wave = std::sin(t * 5.f), kick = std::cos(t * 10.f);
+        rise = px(wave);
+        tilt = dir * 2;
+        la.length = ra.length = 6 + px(2 * wave);
+        la.reach = -px(4 + 2 * std::cos(t * 5.f));
+        ra.reach = -la.reach;
+        la.bend = -1;
+        ra.bend = 1;
+        ll.length -= 4 + px(2 * kick);
+        rl.length -= 4 - px(2 * kick);
+        ll.reach = -dir * 4 - px(2 * kick);
+        rl.reach = -dir * 4 + px(2 * kick);
+        break;
+    }
+    }
+
+    int head_y = 45 - g.total_height + drop - rise;
+    int lean = px(posture * 1.5f) * dir + tilt + sway;
+    int torso_h = g.torso_h - compress;
+    la.y = ra.y = head_y + 9;
+    la.x = 16 - shoulders / 2 - g.arm_base_thick + lean + inset;
+    ra.x = 16 + shoulders / 2 + lean - inset;
+    ll.y = rl.y = head_y + 8 + torso_h;
+    // Compensate for changes in hip height while the supporting foot is planted.
+    int support = cmd.state == AnimationState::Run || cmd.state == AnimationState::Swim
+                ? 0 : rise + compress;
+    for (auto limb : {&ll, &rl}) limb->length = std::max(2, limb->length + support);
+    for (auto arm : {&la, &ra}) {
+        arm->length = std::max(3, arm->length);
+        arm->reach = std::clamp(arm->reach, -arm->x, 31 - g.arm_base_thick - arm->x);
+    }
+    return {13 + px(posture * 3.f) * dir + tilt + sway, head_y, torso_h, lean, shoulders, la, ra, ll, rl};
+}
+} // namespace detail
+
 inline PosedPlacement compute_posed_placement(
-    const BodyGeometry& geo,
-    float posture,
-    const PhysicalConditionSet& conditions,
+    const BodyGeometry& geo, float posture, const PhysicalConditionSet& conditions,
     const AnimationCommand& cmd
 ) {
     PosedPlacement placement;
-
-    int total_height = geo.total_height;
-    int head_w = 7;
-    int head_h = 8;
-    int leg_len = geo.leg_len;
-    int torso_h = geo.torso_h;
-    int arm_len = geo.arm_len;
-
-    float t = cmd.anim_time * cmd.speed;
-    int leg_l_dy = 0, leg_r_dy = 0;
-    int arm_l_dy = 0, arm_r_dy = 0;
-    int bob_y = 0;
-
-    switch (cmd.state) {
-        case AnimationState::Idle:
-            bob_y = static_cast<int>(std::sin(t * 3.0f) * 0.8f);
-            break;
-        case AnimationState::Walk: {
-            float cycle = std::sin(t * 8.0f);
-            leg_l_dy = static_cast<int>(cycle * 2.5f);
-            leg_r_dy = -leg_l_dy;
-            arm_l_dy = -leg_l_dy;
-            arm_r_dy = leg_l_dy;
-            bob_y = static_cast<int>(std::abs(cycle) * 1.0f);
-            break;
-        }
-        case AnimationState::Run: {
-            float cycle = std::sin(t * 14.0f);
-            leg_l_dy = static_cast<int>(cycle * 4.0f);
-            leg_r_dy = -leg_l_dy;
-            arm_l_dy = -leg_l_dy;
-            arm_r_dy = leg_l_dy;
-            bob_y = static_cast<int>(std::abs(cycle) * 2.0f);
-            break;
-        }
-        case AnimationState::Attack: {
-            float cycle = std::sin(t * 10.0f);
-            arm_r_dy = -static_cast<int>(std::abs(cycle) * 6.0f);
-            break;
-        }
-        case AnimationState::Fall: {
-            total_height = 14;
-            head_h = 6;
-            torso_h = 5;
-            leg_len = 3;
-            break;
-        }
-        case AnimationState::Swim: {
-            bob_y = static_cast<int>(std::sin(t * 5.0f) * 1.5f);
-            leg_l_dy = static_cast<int>(std::sin(t * 6.0f) * 2.0f);
-            leg_r_dy = -leg_l_dy;
-            arm_l_dy = static_cast<int>(std::cos(t * 6.0f) * 3.0f);
-            arm_r_dy = -arm_l_dy;
-            break;
-        }
-    }
-
-    int cx = 32 / 2;
-    int ground_y = 48 - 3;
-    int base_y = ground_y - total_height - bob_y;
-
-    float post = posture;
-    int dir_sign = (cmd.direction == Direction::East) ? 1 : ((cmd.direction == Direction::West) ? -1 : 0);
-    int head_lean_x = static_cast<int>(std::round(post * 3.0f)) * dir_sign;
-    int torso_lean_x = static_cast<int>(std::round(post * 1.5f)) * dir_sign;
-    int head_drop_y = (post > 0.2f) ? static_cast<int>(std::round(post * 1.5f)) : 0;
-
-    int head_x = cx - head_w / 2 + head_lean_x;
-    int head_y = base_y + head_drop_y;
-    int neck_y = head_y + head_h - 1;
-    int torso_y = neck_y + 1;
-    int hips_y = torso_y + torso_h;
-
-    int shoulder_w = geo.shoulder_w;
-    int arm_base_thick = geo.arm_base_thick;
-    int arm_y = torso_y + 1;
-    int arm_l_x = cx - shoulder_w / 2 - arm_base_thick + torso_lean_x;
-    int arm_r_x = cx + shoulder_w / 2 + torso_lean_x;
-
-    int leg_gap = geo.leg_gap;
-    int thigh_thick = geo.thigh_thick;
-    int leg_l_center = cx - 2 - leg_gap;
-    int leg_r_center = cx + 2 + leg_gap;
-
-    // BodyPart::Head
-    auto& p_head = placement.get(BodyPart::Head);
-    p_head.bounds = {head_x, head_y, head_w, head_h};
-    p_head.origin = {head_x, head_y};
-    p_head.attach_point = {head_x + head_w / 2, neck_y};
-    p_head.is_present = !conditions.is_amputated(BodyPart::Head);
-
-    // BodyPart::Torso
-    auto& p_torso = placement.get(BodyPart::Torso);
-    p_torso.bounds = {cx - shoulder_w / 2, torso_y, shoulder_w, torso_h};
-    p_torso.origin = {cx - shoulder_w / 2, torso_y};
-    p_torso.attach_point = {cx, hips_y};
-    p_torso.is_present = !conditions.is_amputated(BodyPart::Torso);
-
-    // BodyPart::LeftArm
-    auto& p_larm = placement.get(BodyPart::LeftArm);
-    p_larm.bounds = {arm_l_x, arm_y + arm_l_dy, arm_base_thick, arm_len - 2};
-    p_larm.origin = {arm_l_x, arm_y + arm_l_dy};
-    p_larm.attach_point = {arm_l_x + arm_base_thick / 2, arm_y + arm_l_dy + arm_len - 2};
-    p_larm.is_present = !conditions.is_amputated(BodyPart::LeftArm);
-
-    // BodyPart::RightArm
-    auto& p_rarm = placement.get(BodyPart::RightArm);
-    p_rarm.bounds = {arm_r_x, arm_y + arm_r_dy, arm_base_thick, arm_len - 2};
-    p_rarm.origin = {arm_r_x, arm_y + arm_r_dy};
-    p_rarm.attach_point = {arm_r_x + arm_base_thick / 2, arm_y + arm_r_dy + arm_len - 2};
-    p_rarm.is_present = !conditions.is_amputated(BodyPart::RightArm);
-
-    // BodyPart::LeftHand
-    auto& p_lhand = placement.get(BodyPart::LeftHand);
-    p_lhand.bounds = {arm_l_x, arm_y + arm_l_dy + arm_len - 2, arm_base_thick + 1, 2};
-    p_lhand.origin = {arm_l_x, arm_y + arm_l_dy + arm_len - 2};
-    p_lhand.attach_point = {arm_l_x, arm_y + arm_l_dy + arm_len - 2};
-    p_lhand.is_present = !conditions.is_amputated(BodyPart::LeftHand) && !conditions.is_amputated(BodyPart::LeftArm);
-
-    // BodyPart::RightHand
-    auto& p_rhand = placement.get(BodyPart::RightHand);
-    p_rhand.bounds = {arm_r_x, arm_y + arm_r_dy + arm_len - 2, arm_base_thick + 1, 2};
-    p_rhand.origin = {arm_r_x, arm_y + arm_r_dy + arm_len - 2};
-    p_rhand.attach_point = {arm_r_x, arm_y + arm_r_dy + arm_len - 2};
-    p_rhand.is_present = !conditions.is_amputated(BodyPart::RightHand) && !conditions.is_amputated(BodyPart::RightArm);
-
-    // BodyPart::LeftLeg
-    auto& p_lleg = placement.get(BodyPart::LeftLeg);
-    p_lleg.bounds = {leg_l_center - thigh_thick / 2, hips_y + leg_l_dy, thigh_thick, leg_len - 1};
-    p_lleg.origin = {leg_l_center - thigh_thick / 2, hips_y + leg_l_dy};
-    p_lleg.attach_point = {leg_l_center, hips_y + leg_len + leg_l_dy - 1};
-    p_lleg.is_present = !conditions.is_amputated(BodyPart::LeftLeg);
-
-    // BodyPart::RightLeg
-    auto& p_rleg = placement.get(BodyPart::RightLeg);
-    p_rleg.bounds = {leg_r_center - thigh_thick / 2, hips_y + leg_r_dy, thigh_thick, leg_len - 1};
-    p_rleg.origin = {leg_r_center - thigh_thick / 2, hips_y + leg_r_dy};
-    p_rleg.attach_point = {leg_r_center, hips_y + leg_len + leg_r_dy - 1};
-    p_rleg.is_present = !conditions.is_amputated(BodyPart::RightLeg);
-
-    // BodyPart::LeftFoot
-    auto& p_lfoot = placement.get(BodyPart::LeftFoot);
-    int lfoot_x = leg_l_center - thigh_thick / 2 - (cmd.direction == Direction::West ? 2 : 1);
-    p_lfoot.bounds = {lfoot_x, hips_y + leg_len + leg_l_dy - 1, thigh_thick + 2, 1};
-    p_lfoot.origin = {lfoot_x, hips_y + leg_len + leg_l_dy - 1};
-    p_lfoot.attach_point = {leg_l_center, hips_y + leg_len + leg_l_dy - 1};
-    p_lfoot.is_present = !conditions.is_amputated(BodyPart::LeftFoot) && !conditions.is_amputated(BodyPart::LeftLeg);
-
-    // BodyPart::RightFoot
-    auto& p_rfoot = placement.get(BodyPart::RightFoot);
-    int rfoot_x = leg_r_center - thigh_thick / 2;
-    p_rfoot.bounds = {rfoot_x, hips_y + leg_len + leg_r_dy - 1, thigh_thick + 2, 1};
-    p_rfoot.origin = {rfoot_x, hips_y + leg_len + leg_r_dy - 1};
-    p_rfoot.attach_point = {leg_r_center, hips_y + leg_len + leg_r_dy - 1};
-    p_rfoot.is_present = !conditions.is_amputated(BodyPart::RightFoot) && !conditions.is_amputated(BodyPart::RightLeg);
-
+    const auto p = detail::frame_pose(geo, posture, cmd);
+    auto place = [&](BodyPart part, PixelRect bounds, AnchorPoint anchor, bool parent = true) {
+        auto& item = placement.get(part);
+        item.bounds = bounds;
+        item.origin = {bounds.x, bounds.y};
+        item.attach_point = anchor;
+        item.is_present = parent && !conditions.is_amputated(part);
+    };
+    place(BodyPart::Head, {p.head_x, p.head_y, 7, 8}, {p.head_x + 3, p.head_y + 7});
+    place(BodyPart::Torso, {16 - p.shoulder_w/2, p.head_y+8, p.shoulder_w, p.torso_h},
+          {16, p.left_leg.y});
+    auto limb = [&](const detail::Limb& l, BodyPart part, BodyPart end, bool arm) {
+        int width = arm ? geo.arm_base_thick : geo.thigh_thick;
+        int offset = arm ? 0 : -width/2;
+        int x = l.at(l.length), y = l.y + l.length;
+        int mid = l.at(l.length/2), next = l.at((l.length+1)/2);
+        int low = std::min({l.x, mid, next, x}), high = std::max({l.x, mid, next, x});
+        place(part, {low + offset, l.y, width + high-low, l.length}, {x + (arm ? width/2 : 0), y});
+        if (end == BodyPart::LeftFoot) offset -= cmd.direction == Direction::West ? 2 : 1;
+        place(end, {x + offset, y, width + (arm ? 1 : 2), arm ? 2 : 1},
+              {x, y}, placement.get(part).is_present);
+    };
+    limb(p.left_arm, BodyPart::LeftArm, BodyPart::LeftHand, true);
+    limb(p.right_arm, BodyPart::RightArm, BodyPart::RightHand, true);
+    limb(p.left_leg, BodyPart::LeftLeg, BodyPart::LeftFoot, false);
+    limb(p.right_leg, BodyPart::RightLeg, BodyPart::RightFoot, false);
     return placement;
 }
 
